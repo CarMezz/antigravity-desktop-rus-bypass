@@ -8,21 +8,21 @@
 
   <br/>
 
-  <a href="https://github.com/CarMezz/antigravity-desktop-rus-bypass/releases/download/v1.0.0/antigravity-ru-bypass-windows-x64.exe">
+  <a href="https://github.com/CarMezz/antigravity-desktop-rus-bypass/releases/download/v1.1.0/antigravity-ru-bypass-windows-x64.exe">
     <img src="https://img.shields.io/badge/СКАЧАТЬ_WINDOWS-x64_.EXE-2ea44f?style=for-the-badge" alt="Скачать для Windows x64" height="50" />
   </a>
 
   <br/><br/>
 
-  <a href="https://github.com/CarMezz/antigravity-desktop-rus-bypass/releases/download/v1.0.0/antigravity-ru-bypass-linux-x64">
+  <a href="https://github.com/CarMezz/antigravity-desktop-rus-bypass/releases/download/v1.1.0/antigravity-ru-bypass-linux-x64">
     <img src="https://img.shields.io/badge/Linux-x64-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Скачать для Linux x64" height="40" />
   </a>
   &nbsp;
-  <a href="https://github.com/CarMezz/antigravity-desktop-rus-bypass/releases/download/v1.0.0/antigravity-ru-bypass-macos-arm64">
+  <a href="https://github.com/CarMezz/antigravity-desktop-rus-bypass/releases/download/v1.1.0/antigravity-ru-bypass-macos-arm64">
     <img src="https://img.shields.io/badge/macOS-Apple_Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Скачать для macOS ARM64" height="40" />
   </a>
   &nbsp;
-  <a href="https://github.com/CarMezz/antigravity-desktop-rus-bypass/releases/download/v1.0.0/antigravity-ru-bypass-macos-x64">
+  <a href="https://github.com/CarMezz/antigravity-desktop-rus-bypass/releases/download/v1.1.0/antigravity-ru-bypass-macos-x64">
     <img src="https://img.shields.io/badge/macOS-Intel_x64-555555?style=for-the-badge&logo=apple&logoColor=white" alt="Скачать для macOS Intel" height="40" />
   </a>
 
