@@ -888,6 +888,24 @@ def _running_antigravity_procs() -> list[str]:
     return found
 
 
+def _kill_antigravity() -> None:
+    """Останавливает Antigravity / language_server, чтобы снять файловые блокировки перед патчем."""
+    s = platform.system()
+    cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    names = ("Antigravity", "Antigravity IDE", "language_server_windows_x64",
+             "language_server", "agy", "antigravity-ru-bypass")
+    for name in names:
+        try:
+            if s == "Windows":
+                subprocess.run(["taskkill", "/F", "/IM", f"{name}.exe"],
+                               capture_output=True, timeout=5, creationflags=cf)
+            else:
+                subprocess.run(["pkill", "-f", name], capture_output=True, timeout=5)
+        except Exception:
+            pass
+    time.sleep(0.5)
+
+
 def discover_targets(cfg: dict) -> tuple[list[Path], list[Path]]:
     s = platform.system()
     home = Path.home()
@@ -1011,11 +1029,16 @@ def run_diag(cfg: dict) -> None:
 
 
 def run_proxy_and_launch(cfg: dict, do_patch: bool, launch_app: bool) -> None:
-    procs = _running_antigravity_procs()
-    if procs and (do_patch or launch_app):
-        print(f"[WARN] Обнаружены запущенные процессы: {', '.join(procs)}")
-        print("       Если Antigravity уже открыт, патч может не примениться, а Electron проигнорирует прокси!")
-        print("       Рекомендуется полностью закрыть Antigravity (включая трей) перед запуском.\n")
+    if do_patch or launch_app:
+        procs = _running_antigravity_procs()
+        if procs:
+            print(f"[INFO] Закрываю запущенные процессы: {', '.join(procs)}")
+        _kill_antigravity()
+        procs = _running_antigravity_procs()
+        if procs:
+            print(f"[WARN] Не удалось закрыть процессы: {', '.join(procs)}")
+            print("       Патч может не примениться, а Electron может проигнорировать прокси.")
+            print("       Рекомендуется закрыть Antigravity вручную (включая трей).\n")
 
     apps, bins = discover_targets(cfg)
     if do_patch:
@@ -1133,6 +1156,11 @@ def menu(cfg: dict) -> int:
             _, bins = discover_targets(cfg)
             if not bins:
                 print("Бинарники не найдены. Добавь путь в config.json -> custom_paths.")
+            else:
+                procs = _running_antigravity_procs()
+                if procs:
+                    print(f"[INFO] Закрываю запущенные процессы: {', '.join(procs)}")
+                _kill_antigravity()
             for b in bins:
                 try:
                     print(f"  {b}: {patch_binary(b)}")
@@ -1171,6 +1199,8 @@ def main() -> int:
         run_proxy_and_launch(cfg, False, False)
         return 0
     if args.cmd == "patch":
+        if not args.dry_run:
+            _kill_antigravity()
         for b in discover_targets(cfg)[1]:
             print(f"{b}: {patch_binary(b, args.dry_run)}")
         return 0
