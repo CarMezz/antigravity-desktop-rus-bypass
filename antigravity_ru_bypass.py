@@ -5,7 +5,7 @@ import argparse, concurrent.futures, hashlib, ipaddress, json, os, platform
 import shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 DOH_POOL_VERSION = 4
 DAILY_URL = "https://daily-cloudcode-pa.googleapis.com"
 DEFAULT_PORT = 18880
