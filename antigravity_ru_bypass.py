@@ -5,41 +5,50 @@ import argparse, concurrent.futures, hashlib, ipaddress, json, os, platform
 import shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
-VERSION = "1.1.0"
-DOH_POOL_VERSION = 3
+VERSION = "1.1.1"
+DOH_POOL_VERSION = 4
 DAILY_URL = "https://daily-cloudcode-pa.googleapis.com"
 DEFAULT_PORT = 18880
 
-# Live DoH pool v3 (pereval.top + magicdns.ru + updated dns-ai.ru + eu.geohide.ru fallback)
+# Live SmartDNS pool v4 (supports DoH 443/8443 + automatic DoT 853 / UDP 53 fallback)
 DOH_PROVIDERS = [
     {"name": "pereval.top", "host": "free.pereval.top", "path": "/dns-query",
-     "bootstrap": ["153.80.200.170"]},
+     "ports": [443], "bootstrap": ["153.80.200.170"]},
     {"name": "magicdns.ru", "host": "dns.magicdns.ru", "path": "/dns-query",
-     "bootstrap": ["217.144.190.216", "109.120.187.249"]},
+     "ports": [443, 8443], "bootstrap": ["217.144.190.216", "109.120.187.249"]},
+    {"name": "magicinfo.art", "host": "api.magicinfo.art", "path": "/dns-query",
+     "ports": [8443], "bootstrap": ["217.144.190.216", "109.120.187.249"]},
     {"name": "dns-ai.ru", "host": "dns.dns-ai.ru", "path": "/dns-query",
-     "bootstrap": ["45.15.184.29", "46.29.165.153"]},
+     "ports": [443], "bootstrap": ["45.15.184.29", "46.29.165.153"]},
+    {"name": "zapret.moe", "host": "dns.zapret.moe", "path": "/dns-query",
+     "ports": [443], "bootstrap": ["83.217.211.149"]},
+    {"name": "xrock.cc", "host": "dns.xrock.cc", "path": "/dns-query",
+     "ports": [443], "bootstrap": ["179.254.158.232", "200.96.110.18"]},
+    {"name": "weavevpn.com", "host": "dns.weavevpn.com", "path": "/dns-query",
+     "ports": [443], "bootstrap": ["87.121.47.34"]},
     {"name": "eu.geohide.ru", "host": "eu.geohide.ru", "path": "/dns-query",
-     "bootstrap": ["217.60.245.219", "217.60.245.233"]},
+     "ports": [443], "bootstrap": ["217.60.245.219", "217.60.245.233"]},
 ]
-_LEGACY_DOH_HOSTS = {"dns.dns-ai.ru", "eu.geohide.ru"}
-_LEGACY_DNS_AI_BOOTSTRAPS = {"45.151.102.219", "194.87.196.13"}
+_STOCK_DOH_HOSTS = {
+    "dns.dns-ai.ru", "eu.geohide.ru", "free.pereval.top", "dns.magicdns.ru",
+    "api.magicinfo.art", "dns.zapret.moe", "dns.xrock.cc", "dns.weavevpn.com",
+}
 
 AI_SUFFIXES = (
     "antigravity-pa.googleapis.com", "antigravity.googleapis.com", "antigravity.google",
     "antigravity-unleash.goog", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
-    "daily-cloudcode-pa.sandbox.googleapis.com", "autopush-cloudcode-pa.googleapis.com",
-    "staging-cloudcode-pa.googleapis.com", "cloudaicompanion.googleapis.com",
-    "cloudaicompanion.sandbox.googleapis.com", "aicode.googleapis.com", "aida.googleapis.com",
-    "generativelanguage.googleapis.com", "aisandbox-pa.googleapis.com", "aiplatform.googleapis.com",
-    "s-aiplatform.googleapis.com", "optimizationguide-pa.googleapis.com",
-    "developerprofiles-pa.googleapis.com", "geller-pa.googleapis.com",
-    "proactivebackend-pa.googleapis.com", "robinfrontend-pa.googleapis.com",
-    "alkalimining-pa.googleapis.com", "webchannel-alkalimining-pa.googleapis.com",
-    "content-push.googleapis.com", "gemini.google.com", "aistudio.google.com",
-    "jules.google.com", "notebooklm.google.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com", "cloudcode-pa.sandbox.googleapis.com",
+    "autopush-cloudcode-pa.googleapis.com", "staging-cloudcode-pa.googleapis.com",
+    "cloudaicompanion.googleapis.com", "cloudaicompanion.sandbox.googleapis.com",
+    "aicode.googleapis.com", "aida.googleapis.com", "generativelanguage.googleapis.com",
+    "aisandbox-pa.googleapis.com", "aiplatform.googleapis.com", "s-aiplatform.googleapis.com",
+    "optimizationguide-pa.googleapis.com", "developerprofiles-pa.googleapis.com",
+    "geller-pa.googleapis.com", "proactivebackend-pa.googleapis.com",
+    "robinfrontend-pa.googleapis.com", "alkalimining-pa.googleapis.com",
+    "webchannel-alkalimining-pa.googleapis.com", "content-push.googleapis.com",
+    "gemini.google.com", "aistudio.google.com", "jules.google.com", "notebooklm.google.com",
 )
 
-# Core API hosts where leaking a Russian IP triggers HTTP 400 / UNSUPPORTED_LOCATION
 CORE_AI_SUFFIXES = (
     "antigravity-pa.googleapis.com", "antigravity.googleapis.com",
     "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
@@ -102,17 +111,11 @@ def load_cfg() -> dict:
             if isinstance(u, dict):
                 old_ver = int(u.get("doh_version", 1) or 1)
                 cfg.update(u)
-                # Auto-migrate stock v1/v2 DoH config without overwriting custom user providers
                 if old_ver < DOH_POOL_VERSION:
                     cur_doh = cfg.get("doh") or []
                     hosts = {d.get("host") for d in cur_doh if isinstance(d, dict)}
-                    if not cur_doh or hosts.issubset(_LEGACY_DOH_HOSTS):
+                    if not cur_doh or hosts.issubset(_STOCK_DOH_HOSTS):
                         cfg["doh"] = [dict(pr) for pr in DOH_PROVIDERS]
-                    else:
-                        for pr in cur_doh:
-                            if isinstance(pr, dict) and pr.get("host") == "dns.dns-ai.ru":
-                                if set(pr.get("bootstrap", [])).issubset(_LEGACY_DNS_AI_BOOTSTRAPS):
-                                    pr["bootstrap"] = ["45.15.184.29", "46.29.165.153"]
                     cfg["doh_version"] = DOH_POOL_VERSION
                     save_cfg(cfg)
         except Exception:
@@ -136,6 +139,28 @@ def ssl_ctx() -> ssl.SSLContext:
         return ssl.create_default_context(cafile=certifi.where())
     except Exception:
         return ssl.create_default_context()
+
+
+def _dial_tcp(host: str, port: int, timeout: float = 10.0) -> socket.socket:
+    """IPv4-first TCP connect (avoids 10s hangs on broken IPv6 routes)."""
+    last_err: OSError | None = None
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError as e:
+        infos, last_err = [], e
+    for af, st, pr, _, sa in infos[:4]:
+        s = socket.socket(af, st, pr)
+        try:
+            s.settimeout(timeout)
+            s.connect(sa)
+            return s
+        except OSError as e:
+            last_err = e
+            s.close()
+    try:
+        return socket.create_connection((host, port), timeout=timeout)
+    except OSError as e:
+        raise last_err or e
 
 
 def is_excluded_ip(ip: str) -> bool:
@@ -199,13 +224,14 @@ def parse_dns_a(msg: bytes) -> list[str]:
     return ips
 
 
-def send_doh_a(target: str, sni: str, path: str, query: bytes, timeout: float = 2.5) -> list[str]:
+def send_doh_a(target: str, sni: str, path: str, query: bytes, port: int = 443, timeout: float = 2.0) -> list[str]:
     try:
-        with socket.create_connection((target, 443), timeout=timeout) as tcp:
+        with _dial_tcp(target, port, timeout=timeout) as tcp:
             tcp.settimeout(timeout)
             with ssl_ctx().wrap_socket(tcp, server_hostname=sni) as tls:
+                host_hdr = sni if port == 443 else f"{sni}:{port}"
                 req = (
-                    f"POST {path} HTTP/1.1\r\nHost: {sni}\r\nContent-Type: application/dns-message\r\n"
+                    f"POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/dns-message\r\n"
                     f"Accept: application/dns-message\r\nContent-Length: {len(query)}\r\nConnection: close\r\n\r\n"
                 ).encode() + query
                 tls.sendall(req)
@@ -240,10 +266,76 @@ def send_doh_a(target: str, sni: str, path: str, query: bytes, timeout: float = 
         return []
 
 
-def probe_head(host: str, ip: str, timeout: float = 3.0) -> float | None:
+def send_dot_a(target: str, sni: str, query: bytes, port: int = 853, timeout: float = 2.0) -> list[str]:
+    try:
+        with _dial_tcp(target, port, timeout=timeout) as tcp:
+            tcp.settimeout(timeout)
+            with ssl_ctx().wrap_socket(tcp, server_hostname=sni) as tls:
+                tls.sendall(struct.pack("!H", len(query)) + query)
+                hdr = bytearray()
+                while len(hdr) < 2:
+                    ch = tls.recv(2 - len(hdr))
+                    if not ch:
+                        return []
+                    hdr.extend(ch)
+                ln = struct.unpack("!H", hdr)[0]
+                if ln < 12 or ln > 65535:
+                    return []
+                body = bytearray()
+                while len(body) < ln:
+                    ch = tls.recv(ln - len(body))
+                    if not ch:
+                        break
+                    body.extend(ch)
+                return parse_dns_a(bytes(body))
+    except Exception:
+        return []
+
+
+def send_udp_dns_a(target: str, query: bytes, port: int = 53, timeout: float = 1.5) -> list[str]:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout)
+            s.sendto(query, (target, port))
+            data, _ = s.recvfrom(4096)
+            return parse_dns_a(data)
+    except Exception:
+        return []
+
+
+def query_provider_a(pr: dict, query: bytes) -> list[str]:
+    host = pr["host"]
+    path = pr.get("path", "/dns-query")
+    ports = pr.get("ports") or [443]
+    bootstraps = pr.get("bootstrap") or []
+    # 1. DoH via bootstrap IPs (443 and alt ports like 8443)
+    for port in ports:
+        for bs in bootstraps:
+            r = send_doh_a(bs, host, path, query, port=port, timeout=1.8)
+            if r:
+                return r
+    # 2. DoT (port 853) fallback if ISP throttles DoH 443
+    for bs in bootstraps[:1]:
+        r = send_dot_a(bs, host, query, timeout=1.8)
+        if r:
+            return r
+    # 3. Direct DoH by hostname
+    for port in ports[:1]:
+        r = send_doh_a(host, host, path, query, port=port, timeout=1.8)
+        if r:
+            return r
+    # 4. Plain UDP:53 fallback to SmartDNS bootstrap IP
+    for bs in bootstraps[:1]:
+        r = send_udp_dns_a(bs, query, timeout=1.5)
+        if r:
+            return r
+    return []
+
+
+def probe_head(host: str, ip: str, timeout: float = 2.8) -> float | None:
     t0 = time.monotonic()
     try:
-        with socket.create_connection((ip, 443), timeout=timeout) as tcp:
+        with _dial_tcp(ip, 443, timeout=timeout) as tcp:
             tcp.settimeout(timeout)
             with ssl_ctx().wrap_socket(tcp, server_hostname=host) as tls:
                 tls.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n".encode())
@@ -253,7 +345,6 @@ def probe_head(host: str, ip: str, timeout: float = 3.0) -> float | None:
                 if len(first) < 2 or not first[0].startswith("HTTP/") or not first[1].isdigit():
                     return None
                 code = int(first[1])
-                # Reject geo/WAF blocks (403), burned relays (429), and broken relays (5xx)
                 if code in (403, 429) or code >= 500 or code < 100:
                     return None
                 if 300 <= code < 400:
@@ -273,18 +364,25 @@ def detect_vpn() -> bool:
     try:
         if s == "Windows":
             out = subprocess.check_output(
-                ["ipconfig"], text=True, errors="replace", timeout=3, creationflags=cf, stderr=subprocess.DEVNULL
+                ["ipconfig"], text=True, encoding="oem", errors="replace",
+                timeout=3, creationflags=cf, stderr=subprocess.DEVNULL
             ).lower()
             keys = (
                 "wireguard", "wintun", "tap-windows", "openvpn", "amnezia",
                 "sing-box", "singbox", "clash", "v2ray", "nekoray", "xray",
-                "vpn", "tun ", "ppp", "tailscale",
+                "tun ", "ppp", "vpn",
             )
-            return any(any(k in b for k in keys) and ("ipv4" in b or "ip address" in b) for b in out.split("\n\n"))
+            ignore = ("radmin", "hamachi", "zerotier", "virtualbox", "vmware", "hyper-v", "vethernet", "wsl", "tailscale")
+            for b in out.split("\n\n"):
+                if any(ig in b for ig in ignore):
+                    continue
+                if any(k in b for k in keys) and ("ipv4" in b or "ip address" in b):
+                    return True
+            return False
         if s == "Linux":
             nd = Path("/sys/class/net")
             return nd.is_dir() and any(
-                p.name.lower().startswith(("tun", "wg", "ppp", "amnezia", "singbox", "xray", "tailscale"))
+                p.name.lower().startswith(("tun", "wg", "ppp", "amnezia", "singbox", "xray"))
                 and (p / "operstate").read_text(errors="ignore").strip().lower() in ("up", "unknown")
                 for p in nd.iterdir()
             )
@@ -303,11 +401,12 @@ class ConnectProxy:
         self.cfg = cfg
         self.suffixes = AI_SUFFIXES + tuple(d.strip().lower() for d in cfg.get("extra_domains", []) if d.strip())
         self.cache: dict[str, tuple[list[str], float, float]] = {}
+        self.known_relays: set[str] = set()
         self.locks: dict[str, threading.Lock] = {}
         self.warn_ts: dict[str, float] = {}
         self.mlock = threading.Lock()
         self.vpn_state = (False, 0.0)
-        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=16)
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=24)
         self.srv: socket.socket | None = None
         self.port, self.running = -1, False
 
@@ -328,7 +427,7 @@ class ConnectProxy:
     def _warn_once(self, host: str, msg: str) -> None:
         now = time.monotonic()
         with self.mlock:
-            if now - self.warn_ts.get(host, 0.0) < 60.0:
+            if now - self.warn_ts.get(host, 0.0) < 30.0:
                 return
             self.warn_ts[host] = now
         print(msg, flush=True)
@@ -378,11 +477,13 @@ class ConnectProxy:
                 return ent[0]
             ips = self._discover(host)
             if not ips:
-                time.sleep(0.8)
+                time.sleep(0.5)
                 ips = self._discover(host)
             if ips:
                 t = time.monotonic()
                 self.cache[host] = (ips, t + 180.0, t + 600.0)
+                with self.mlock:
+                    self.known_relays.update(ips)
                 return ips
             return ent[0] if (ent and time.monotonic() < ent[2]) else []
 
@@ -392,32 +493,34 @@ class ConnectProxy:
 
     def _discover(self, host: str) -> list[str]:
         q = build_dns_a(host)
-
-        def q_prov(pr: dict) -> list[str]:
-            for bs in pr.get("bootstrap", []):
-                r = send_doh_a(bs, pr["host"], pr.get("path", "/dns-query"), q)
-                if r:
-                    return r
-            return send_doh_a(pr["host"], pr["host"], pr.get("path", "/dns-query"), q)
-
-        futs = [self.pool.submit(q_prov, pr) for pr in (self.cfg.get("doh") or DOH_PROVIDERS)]
+        futs = [self.pool.submit(query_provider_a, pr, q) for pr in (self.cfg.get("doh") or DOH_PROVIDERS)]
         futs.append(self.pool.submit(lambda: [i[4][0] for i in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)]))
+        done, _ = concurrent.futures.wait(futs, timeout=3.5)
         cands, seen = [], set()
-        for f in futs:
+        for f in done:
             try:
-                for ip in f.result(timeout=3.5):
+                for ip in f.result():
                     if ip not in seen and not is_excluded_ip(ip):
                         seen.add(ip)
                         cands.append(ip)
             except Exception:
                 pass
+        # Also test already-verified relays from other Google AI hosts if DNS had none
+        if not cands:
+            with self.mlock:
+                for ip in self.known_relays:
+                    if ip not in seen and not is_excluded_ip(ip):
+                        seen.add(ip)
+                        cands.append(ip)
         if not cands:
             return []
         probes = {self.pool.submit(probe_head, host, ip): ip for ip in cands}
+        pdone, _ = concurrent.futures.wait(probes.keys(), timeout=3.2)
         ranked: list[tuple[float, str]] = []
-        for f, ip in probes.items():
+        for f in pdone:
+            ip = probes[f]
             try:
-                r = f.result(timeout=3.5)
+                r = f.result()
                 if r is not None:
                     ranked.append((r, ip))
             except Exception:
@@ -448,35 +551,36 @@ class ConnectProxy:
     def _connect(self, host: str, port: int) -> socket.socket:
         mode = self.cfg.get("mode", "auto")
         if port != 443 or not self.is_ai(host) or mode == "direct":
-            return socket.create_connection((host, port), timeout=10.0)
+            return _dial_tcp(host, port, timeout=10.0)
         if mode == "vpn_only" or (mode == "auto" and self.vpn_on()):
             try:
-                return socket.create_connection((host, port), timeout=10.0)
+                return _dial_tcp(host, port, timeout=8.0)
             except OSError:
                 if mode == "vpn_only":
                     raise
         ips = self.resolve_smart_all(host)
         for ip in ips:
             try:
-                return socket.create_connection((ip, port), timeout=10.0)
+                return _dial_tcp(ip, port, timeout=8.0)
             except OSError:
                 continue
         if ips:
             self.cache.pop(host, None)
             for ip in self.resolve_smart_all(host, True):
                 try:
-                    return socket.create_connection((ip, port), timeout=10.0)
+                    return _dial_tcp(ip, port, timeout=8.0)
                 except OSError:
                     continue
         if self.is_core_ai(host):
             if mode == "smartdns_only":
-                self._warn_once(host, f"[ERR] Нет рабочего SmartDNS-релея для {host} (прямое подключение заблокировано в smartdns_only).")
+                self._warn_once(host, f"[ERR] Нет рабочего SmartDNS-релея для {host} (smartdns_only — прямое соединение запрещено).")
                 raise OSError(f"No SmartDNS relay for {host}")
-            self._warn_once(host, f"[WARN] SmartDNS не вернул рабочий релей для {host} — возможна ошибка региона! Запусти [5] Проверить связь.")
-        return socket.create_connection((host, port), timeout=10.0)
+            self._warn_once(host, f"[WARN] SmartDNS не нашёл рабочий релей для {host} — пробую напрямую (запусти [5] Проверить связь).")
+        return _dial_tcp(host, port, timeout=10.0)
 
     def _handle(self, client: socket.socket) -> None:
         up: socket.socket | None = None
+        host, port = "?", 443
         try:
             client.settimeout(15.0)
             buf = bytearray()
@@ -498,7 +602,8 @@ class ConnectProxy:
                 if ":" in tgt and not tgt.startswith("[")
                 else (tgt.strip("[]"), 443)
             )
-            up = self._connect(host.lower(), port)
+            host = host.lower()
+            up = self._connect(host, port)
             up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             client.settimeout(None)
             up.settimeout(None)
@@ -520,7 +625,8 @@ class ConnectProxy:
             t.start()
             pipe(up, client)
             t.join(timeout=2.0)
-        except Exception:
+        except Exception as e:
+            self._warn_once(f"502:{host}", f"[502] CONNECT {host}:{port} -> {type(e).__name__}: {e}")
             try:
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
             except OSError:
@@ -685,22 +791,18 @@ def _scan_body(body: bytes, arch: str):
 
     i, n = 0, len(body)
     while i < n - 4:
-        # cmp byte ptr [reg+8], 0 ; jz/jnz
         if body[i] == 0x80 and 0x78 <= body[i + 1] <= 0x7F and body[i + 1] != 0x7C and body[i + 2] == 8 and body[i + 3] == 0 and is_j(i + 4):
             raw.append((i, b"\x48\x85\xe4\x90"))
             i += 4
             continue
-        # cmp byte ptr [r8..r15+8], 0 ; jz/jnz
         if i + 5 < n and body[i] == 0x41 and body[i + 1] == 0x80 and 0x78 <= body[i + 2] <= 0x7F and body[i + 2] != 0x7C and body[i + 3] == 8 and body[i + 4] == 0 and is_j(i + 5):
             raw.append((i, b"\x48\x85\xe4\x90\x90"))
             i += 5
             continue
-        # Already patched cmp -> test rsp, rsp; nop [nop]
         if body[i:i + 4] == b"\x48\x85\xe4\x90" and (is_j(i + 4) or (i + 5 < n and body[i + 4] == 0x90 and is_j(i + 5))):
             pat.append(i)
             i += 4
             continue
-        # movzx dst, byte ptr [src+8] ; test dst, dst ; jz/jnz
         if i + 6 < n and body[i] == 0x0F and body[i + 1] == 0xB6 and body[i + 3] == 8:
             m = body[i + 2]
             mod, dst, src = (m >> 6) & 3, (m >> 3) & 7, m & 7
@@ -709,7 +811,6 @@ def _scan_body(body: bytes, arch: str):
                 raw.append((i, bytes((0x31, tm, 0xFF, 0xC0 | dst))))
                 i += 4
                 continue
-        # REX.B movzx dst, byte ptr [r8..r15+8] ; test dst, dst ; jz/jnz
         if i + 7 < n and body[i] == 0x41 and body[i + 1] == 0x0F and body[i + 2] == 0xB6 and body[i + 4] == 8:
             m = body[i + 3]
             mod, dst, src = (m >> 6) & 3, (m >> 3) & 7, m & 7
@@ -718,7 +819,6 @@ def _scan_body(body: bytes, arch: str):
                 raw.append((i, bytes((0x31, tm, 0xFF, 0xC0 | dst, 0x90))))
                 i += 5
                 continue
-        # Already patched movzx -> xor dst, dst; inc dst [nop]
         if i + 6 < n and body[i] == 0x31 and body[i + 2] == 0xFF and (body[i + 3] & 0xF8) == 0xC0:
             dst = body[i + 3] & 7
             tm = 0xC0 | (dst << 3) | dst
@@ -783,7 +883,6 @@ def patch_binary(path: Path, dry_run: bool = False) -> str:
     if dry_run:
         return f"dry-run: {len(edits)} site(s) in {len(funcs)} func(s)"
 
-    # Backup outside .app / install dir (refresh backup if binary was updated externally)
     st_file = data_dir() / "patch-state.json"
     state = json.loads(st_file.read_text("utf-8")) if st_file.is_file() else {}
     key = str(path.resolve())
@@ -870,7 +969,7 @@ def _running_antigravity_procs() -> list[str]:
     found: list[str] = []
     try:
         if s == "Windows":
-            out = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True, errors="replace", timeout=3, creationflags=cf)
+            out = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True, encoding="oem", errors="replace", timeout=3, creationflags=cf)
             for line in out.splitlines():
                 nm = line.split(",", 1)[0].strip('"')
                 low = nm.lower()
@@ -886,24 +985,6 @@ def _running_antigravity_procs() -> list[str]:
     except Exception:
         pass
     return found
-
-
-def _kill_antigravity() -> None:
-    """Останавливает Antigravity / language_server, чтобы снять файловые блокировки перед патчем."""
-    s = platform.system()
-    cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    names = ("Antigravity", "Antigravity IDE", "language_server_windows_x64",
-             "language_server", "agy", "antigravity-ru-bypass")
-    for name in names:
-        try:
-            if s == "Windows":
-                subprocess.run(["taskkill", "/F", "/IM", f"{name}.exe"],
-                               capture_output=True, timeout=5, creationflags=cf)
-            else:
-                subprocess.run(["pkill", "-f", name], capture_output=True, timeout=5)
-        except Exception:
-            pass
-    time.sleep(0.5)
 
 
 def discover_targets(cfg: dict) -> tuple[list[Path], list[Path]]:
@@ -932,7 +1013,6 @@ def discover_targets(cfg: dict) -> tuple[list[Path], list[Path]]:
             home / ".antigravity", home / ".antigravity-ide", home / ".antigravity-server", home / ".gemini",
         ]
 
-    # Also check VS Code / Cursor / Windsurf Antigravity extensions
     for ext_root in (home / ".vscode/extensions", home / ".cursor/extensions", home / ".windsurf/extensions"):
         if ext_root.is_dir():
             for child in ext_root.iterdir():
@@ -983,16 +1063,10 @@ def discover_targets(cfg: dict) -> tuple[list[Path], list[Path]]:
 def run_diag(cfg: dict) -> None:
     vpn = detect_vpn()
     print(f"OS: {platform.system()} {platform.machine()} | Mode: {cfg['mode']} | VPN: {'ON' if vpn else 'OFF'}")
-    print("\nПроверка DoH-провайдеров (cloudcode-pa.googleapis.com):")
+    print("\nПроверка SmartDNS-провайдеров (cloudcode-pa.googleapis.com):")
     q = build_dns_a("cloudcode-pa.googleapis.com")
     for pr in (cfg.get("doh") or DOH_PROVIDERS):
-        ips = []
-        for bs in pr.get("bootstrap", []):
-            ips = send_doh_a(bs, pr["host"], pr.get("path", "/dns-query"), q)
-            if ips:
-                break
-        if not ips:
-            ips = send_doh_a(pr["host"], pr["host"], pr.get("path", "/dns-query"), q)
+        ips = query_provider_a(pr, q)
         good = [ip for ip in ips if not is_excluded_ip(ip)]
         if good:
             print(f"  [OK]   {pr['name']:16s} -> {', '.join(good)}")
@@ -1001,7 +1075,7 @@ def run_diag(cfg: dict) -> None:
         else:
             print(f"  [FAIL] {pr['name']:16s} -> нет ответа")
 
-    print("\nПроверка маршрутов SmartDNS:")
+    print("\nПроверка маршрутов SmartDNS (HTTPS HEAD):")
     p = ConnectProxy(cfg)
     for host in (
         "cloudcode-pa.googleapis.com",
@@ -1016,7 +1090,7 @@ def run_diag(cfg: dict) -> None:
 
     procs = _running_antigravity_procs()
     if procs:
-        print(f"\n[WARN] Сейчас запущены процессы: {', '.join(procs)} (закрой Antigravity перед патчем/перезапуском!)")
+        print(f"\n[WARN] Сейчас запущены процессы: {', '.join(procs)} (закрой Antigravity перед запуском!)")
 
     apps, bins = discover_targets(cfg)
     print(f"\nНайдено приложений: {len(apps)}, бинарников для патча: {len(bins)}")
@@ -1029,16 +1103,10 @@ def run_diag(cfg: dict) -> None:
 
 
 def run_proxy_and_launch(cfg: dict, do_patch: bool, launch_app: bool) -> None:
-    if do_patch or launch_app:
-        procs = _running_antigravity_procs()
-        if procs:
-            print(f"[INFO] Закрываю запущенные процессы: {', '.join(procs)}")
-        _kill_antigravity()
-        procs = _running_antigravity_procs()
-        if procs:
-            print(f"[WARN] Не удалось закрыть процессы: {', '.join(procs)}")
-            print("       Патч может не примениться, а Electron может проигнорировать прокси.")
-            print("       Рекомендуется закрыть Antigravity вручную (включая трей).\n")
+    procs = _running_antigravity_procs()
+    if procs and (do_patch or launch_app):
+        print(f"[WARN] Обнаружены запущенные процессы: {', '.join(procs)}")
+        print("       Полностью закрой Antigravity (и трей/Диспетчер задач), иначе прокси/патч могут не примениться!\n")
 
     apps, bins = discover_targets(cfg)
     if do_patch:
@@ -1055,6 +1123,14 @@ def run_proxy_and_launch(cfg: dict, do_patch: bool, launch_app: bool) -> None:
     proxy = ConnectProxy(cfg)
     port = proxy.start()
     proxy_url = f"http://127.0.0.1:{port}"
+
+    # Pre-warm SmartDNS relays before launching Antigravity so sign-in never hits 502 on cold start
+    if cfg.get("mode") in ("auto", "smartdns_only") and not (cfg.get("mode") == "auto" and proxy.vpn_on()):
+        print("[INFO] Подбираю быстрый SmartDNS-релей...")
+        cc_ip = proxy.resolve_smart("cloudcode-pa.googleapis.com")
+        dc_ip = proxy.resolve_smart("daily-cloudcode-pa.googleapis.com")
+        print(f"[SMARTDNS] cloudcode-pa: {cc_ip or 'FAIL'} | daily-cloudcode-pa: {dc_ip or 'FAIL'}")
+
     daily = proxy.use_daily()
     print(f"\n[OK] Прокси запущен: {proxy_url} | Режим: {cfg['mode']} | VPN: {'ON' if proxy.vpn_on() else 'OFF'}")
     if daily:
@@ -1106,7 +1182,6 @@ def selftest() -> int:
     )
     assert parse_dns_a(fake_resp) == ["153.80.200.170"]
 
-    # Test x64 handleAuthResult gate patching + idempotency
     x64_sample = bytearray(b"\x48\x85\xc9\x0f\x84\x10\x00\x00\x00\x80\x79\x08\x00\x0f\x85\x20\x00\x00\x00")
     raw, pat = _scan_body(bytes(x64_sample), "x64")
     assert len(raw) == 1 and raw[0][0] == 9 and not pat
@@ -1114,7 +1189,6 @@ def selftest() -> int:
     raw2, pat2 = _scan_body(bytes(x64_sample), "x64")
     assert not raw2 and pat2 == [9]
 
-    # Test ARM64 ldrb w2, [x8, #8]; cbz w2, +8
     arm_sample = bytearray(struct.pack("<II", 0x39402102, 0x34000042))
     raw, pat = _scan_body(bytes(arm_sample), "arm64")
     assert len(raw) == 1 and raw[0][0] == 0 and not pat
@@ -1144,7 +1218,7 @@ def menu(cfg: dict) -> int:
         print("[2] Только прокси + запуск (без патча файлов)")
         print("[3] Только патч входа в аккаунт (убрать User is ineligible)")
         print("[4] Откатить патч (вернуть оригинальные файлы)")
-        print("[5] Проверить связь (DoH / SmartDNS / бинарники)")
+        print("[5] Проверить связь (SmartDNS / DoH / бинарники)")
         print("[6] Сменить режим (auto -> vpn_only -> smartdns_only -> direct)")
         print("[0] Выход")
         ch = input("\nВыбор [0-6]: ").strip()
@@ -1156,11 +1230,6 @@ def menu(cfg: dict) -> int:
             _, bins = discover_targets(cfg)
             if not bins:
                 print("Бинарники не найдены. Добавь путь в config.json -> custom_paths.")
-            else:
-                procs = _running_antigravity_procs()
-                if procs:
-                    print(f"[INFO] Закрываю запущенные процессы: {', '.join(procs)}")
-                _kill_antigravity()
             for b in bins:
                 try:
                     print(f"  {b}: {patch_binary(b)}")
@@ -1199,8 +1268,6 @@ def main() -> int:
         run_proxy_and_launch(cfg, False, False)
         return 0
     if args.cmd == "patch":
-        if not args.dry_run:
-            _kill_antigravity()
         for b in discover_targets(cfg)[1]:
             print(f"{b}: {patch_binary(b, args.dry_run)}")
         return 0
