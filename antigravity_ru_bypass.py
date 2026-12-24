@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Antigravity Desktop RU Bypass (Win/Mac/Linux): VPN-aware SmartDNS proxy + Go pclntab patcher."""
+"""Antigravity + Gemini Desktop RU Bypass (Win/Mac/Linux): VPN-aware SmartDNS proxy + Go pclntab patcher."""
 
 import argparse, concurrent.futures, hashlib, ipaddress, json, os, platform
 import shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 DOH_POOL_VERSION = 4
 DAILY_URL = "https://daily-cloudcode-pa.googleapis.com"
 DEFAULT_PORT = 18880
@@ -34,7 +34,9 @@ _STOCK_DOH_HOSTS = {
     "api.magicinfo.art", "dns.zapret.moe", "dns.xrock.cc", "dns.weavevpn.com",
 }
 
+# Combined suffix list: Antigravity + Gemini (web + desktop)
 AI_SUFFIXES = (
+    # --- Antigravity ---
     "antigravity-pa.googleapis.com", "antigravity.googleapis.com", "antigravity.google",
     "antigravity-unleash.goog", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.sandbox.googleapis.com", "cloudcode-pa.sandbox.googleapis.com",
@@ -47,15 +49,27 @@ AI_SUFFIXES = (
     "robinfrontend-pa.googleapis.com", "alkalimining-pa.googleapis.com",
     "webchannel-alkalimining-pa.googleapis.com", "content-push.googleapis.com",
     "gemini.google.com", "aistudio.google.com", "jules.google.com", "notebooklm.google.com",
+    # --- Gemini (web + desktop) ---
+    "gemini.google", "gemini.gstatic.com",
+    "jnn-pa.googleapis.com", "waa-pa.clients6.google.com",
+    "alkalicore-pa.clients6.google.com", "content-autofill.googleapis.com",
+    "accounts.google.com", "www.googleapis.com", "apis.google.com",
+    "ogs.google.com", "play.google.com", "lh5.googleusercontent.com",
+    "fonts.googleapis.com", "ssl.gstatic.com", "www.gstatic.com", "www.google.com",
 )
 
 CORE_AI_SUFFIXES = (
+    # --- Antigravity ---
     "antigravity-pa.googleapis.com", "antigravity.googleapis.com",
     "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
     "autopush-cloudcode-pa.googleapis.com", "cloudaicompanion.googleapis.com",
     "aicode.googleapis.com", "generativelanguage.googleapis.com",
     "aiplatform.googleapis.com", "aisandbox-pa.googleapis.com",
     "alkalimining-pa.googleapis.com",
+    # --- Gemini ---
+    "gemini.google.com", "robinfrontend-pa.googleapis.com",
+    "jnn-pa.googleapis.com", "geller-pa.googleapis.com",
+    "proactivebackend-pa.googleapis.com", "aistudio.google.com",
 )
 
 # Known Russian / broken relays that must never win RTT selection
@@ -75,11 +89,14 @@ EXCLUDED_NETS = tuple(ipaddress.IPv4Network(c) for c in (
     "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
 ))
 
+# Antigravity language_server + GeminiConnector (best-effort patterns)
 AUTH_SUFFIXES = (
     "(*PersonalAuthValidator).Validate",
     "(*EnterpriseAuthValidator).Validate",
     "(*ServerBackend).handleAuthResult",
     "(*ServerBackend).handleAuthResult.func1",
+    "(*AuthValidator).Validate",
+    "handleAuthResult",
 )
 PCLN_MAGICS = (b"\xf1\xff\xff\xff", b"\xf2\xff\xff\xff", b"\xf0\xff\xff\xff")
 _TX_LOCK, _TX_ID = threading.Lock(), 0x1337
@@ -308,23 +325,19 @@ def query_provider_a(pr: dict, query: bytes) -> list[str]:
     path = pr.get("path", "/dns-query")
     ports = pr.get("ports") or [443]
     bootstraps = pr.get("bootstrap") or []
-    # 1. DoH via bootstrap IPs (443 and alt ports like 8443)
     for port in ports:
         for bs in bootstraps:
             r = send_doh_a(bs, host, path, query, port=port, timeout=1.8)
             if r:
                 return r
-    # 2. DoT (port 853) fallback if ISP throttles DoH 443
     for bs in bootstraps[:1]:
         r = send_dot_a(bs, host, query, timeout=1.8)
         if r:
             return r
-    # 3. Direct DoH by hostname
     for port in ports[:1]:
         r = send_doh_a(host, host, path, query, port=port, timeout=1.8)
         if r:
             return r
-    # 4. Plain UDP:53 fallback to SmartDNS bootstrap IP
     for bs in bootstraps[:1]:
         r = send_udp_dns_a(bs, query, timeout=1.5)
         if r:
@@ -505,7 +518,6 @@ class ConnectProxy:
                         cands.append(ip)
             except Exception:
                 pass
-        # Also test already-verified relays from other Google AI hosts if DNS had none
         if not cands:
             with self.mlock:
                 for ip in self.known_relays:
@@ -529,6 +541,7 @@ class ConnectProxy:
         return [ip for _, ip in ranked]
 
     def use_daily(self) -> bool:
+        """Antigravity-specific daily fallback. No-op for Gemini traffic."""
         if self.cfg.get("force_daily"):
             return True
         if self.cfg.get("mode") == "direct":
@@ -957,15 +970,19 @@ def _is_valid_patch_target(p: Path) -> bool:
     if not p.is_file():
         return False
     n = p.name.lower()
-    if any(bad in n for bad in ("desktop-rtc", "helper")) or n.endswith(_BAD_EXTS):
+    if any(bad in n for bad in ("desktop-rtc", "helper", "launcher")) or n.endswith(_BAD_EXTS):
         return False
-    return n.startswith("language_server") or n in ("agy", "agy.exe")
+    return (
+        n.startswith("language_server")
+        or n in ("agy", "agy.exe")
+        or n in ("geminiconnector", "geminiconnector.exe", "gemini_connector.exe")
+    )
 
 
-def _running_antigravity_procs() -> list[str]:
+def _running_target_procs() -> list[str]:
     s = platform.system()
     cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    names = ("antigravity", "language_server")
+    names = ("antigravity", "language_server", "geminiconnector", "gemini")
     found: list[str] = []
     try:
         if s == "Windows":
@@ -996,21 +1013,28 @@ def discover_targets(cfg: dict) -> tuple[list[Path], list[Path]]:
         ad = Path(os.environ.get("APPDATA", ""))
         pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
         roots += [
+            # Antigravity
             la / "Programs/Antigravity", la / "Programs/Antigravity IDE", la / "Antigravity",
             pf / "Antigravity", pf / "Antigravity IDE", ad / "Antigravity",
             home / ".antigravity", home / ".antigravity-ide", home / ".antigravity-server", home / ".gemini",
+            # Gemini Desktop
+            la / "Google/Gemini", la / "Programs/Google/Gemini", ad / "Google/Gemini",
+            pf / "Google/Gemini",
         ]
     elif s == "Darwin":
         roots += [
             Path("/Applications/Antigravity.app"), Path("/Applications/Antigravity IDE.app"),
             home / "Applications/Antigravity.app", home / "Applications/Antigravity IDE.app",
             home / ".antigravity", home / ".antigravity-ide", home / ".antigravity-server", home / ".gemini",
+            Path("/Applications/Gemini.app"), home / "Applications/Gemini.app",
         ]
     else:
         roots += [
             Path("/opt/Antigravity"), Path("/opt/antigravity"), Path("/usr/share/antigravity"),
             Path("/usr/lib/antigravity"), home / ".local/share/antigravity",
             home / ".antigravity", home / ".antigravity-ide", home / ".antigravity-server", home / ".gemini",
+            Path("/opt/google/gemini"), Path("/usr/share/google/gemini"),
+            home / ".local/share/google/gemini",
         ]
 
     for ext_root in (home / ".vscode/extensions", home / ".cursor/extensions", home / ".windsurf/extensions"):
@@ -1032,9 +1056,11 @@ def discover_targets(cfg: dict) -> tuple[list[Path], list[Path]]:
         if s == "Darwin" and r.suffix == ".app":
             macos_dir = r / "Contents/MacOS"
             if macos_dir.is_dir():
-                for b in macos_dir.iterdir():
-                    if b.is_file() and os.access(b, os.X_OK) and b not in apps:
-                        apps.append(b)
+                want = r.stem.lower()
+                for b in sorted(macos_dir.iterdir()):
+                    if b.is_file() and os.access(b, os.X_OK) and b.name.lower() == want:
+                        if b not in apps:
+                            apps.append(b)
                         break
         for root_d, dirs, files in os.walk(r):
             depth = len(Path(root_d).relative_to(r).parts)
@@ -1042,9 +1068,9 @@ def discover_targets(cfg: dict) -> tuple[list[Path], list[Path]]:
             for fn in files:
                 fp = Path(root_d) / fn
                 low = fn.lower()
-                if s == "Windows" and low in ("antigravity.exe", "antigravity ide.exe") and fp not in apps:
+                if s == "Windows" and low in ("antigravity.exe", "antigravity ide.exe", "gemini.exe") and fp not in apps:
                     apps.append(fp)
-                elif s == "Linux" and low in ("antigravity", "antigravity-ide") and os.access(fp, os.X_OK) and fp not in apps:
+                elif s == "Linux" and low in ("antigravity", "antigravity-ide", "gemini") and os.access(fp, os.X_OK) and fp not in apps:
                     apps.append(fp)
                 if _is_valid_patch_target(fp) and fp.resolve() not in seen_p:
                     seen_p.add(fp.resolve())
@@ -1060,11 +1086,40 @@ def discover_targets(cfg: dict) -> tuple[list[Path], list[Path]]:
     return apps, patchables
 
 
+def _launch_apps(apps: list[Path], proxy_url: str, daily: bool) -> None:
+    if not apps:
+        return
+    groups: dict[str, Path] = {}
+    for a in apps:
+        n = a.name.lower()
+        kind = "gemini" if "gemini" in n else ("antigravity" if "antigravity" in n else "other")
+        groups.setdefault(kind, a)
+    for kind, app in groups.items():
+        env = os.environ.copy()
+        env.update({
+            "HTTPS_PROXY": proxy_url, "https_proxy": proxy_url,
+            "HTTP_PROXY": proxy_url, "http_proxy": proxy_url,
+            "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
+        })
+        if daily and kind == "antigravity":
+            env["CLOUD_CODE_URL"] = DAILY_URL
+        cmd = [
+            str(app),
+            f"--proxy-server={proxy_url}",
+            "--proxy-bypass-list=localhost;127.0.0.1;[::1]",
+        ]
+        print(f"[LAUNCH] {app}")
+        try:
+            subprocess.Popen(cmd, env=env)
+        except OSError as e:
+            print(f"[WARN] Не удалось запустить {app}: {e}")
+
+
 def run_diag(cfg: dict) -> None:
     vpn = detect_vpn()
     print(f"OS: {platform.system()} {platform.machine()} | Mode: {cfg['mode']} | VPN: {'ON' if vpn else 'OFF'}")
-    print("\nПроверка SmartDNS-провайдеров (cloudcode-pa.googleapis.com):")
-    q = build_dns_a("cloudcode-pa.googleapis.com")
+    print("\nПроверка SmartDNS-провайдеров (gemini.google.com):")
+    q = build_dns_a("gemini.google.com")
     for pr in (cfg.get("doh") or DOH_PROVIDERS):
         ips = query_provider_a(pr, q)
         good = [ip for ip in ips if not is_excluded_ip(ip)]
@@ -1078,45 +1133,52 @@ def run_diag(cfg: dict) -> None:
     print("\nПроверка маршрутов SmartDNS (HTTPS HEAD):")
     p = ConnectProxy(cfg)
     for host in (
+        # Antigravity
         "cloudcode-pa.googleapis.com",
         "daily-cloudcode-pa.googleapis.com",
         "antigravity-pa.googleapis.com",
+        # Gemini
+        "gemini.google.com",
         "generativelanguage.googleapis.com",
+        "robinfrontend-pa.googleapis.com",
+        "jnn-pa.googleapis.com",
     ):
         ip = p.resolve_smart(host)
         rtt = probe_head(host, ip) if ip else None
         st = f"OK -> {ip} ({rtt:.0f} ms)" if (ip and rtt is not None) else "FAIL"
         print(f"  {host:38s}: {st}")
 
-    procs = _running_antigravity_procs()
+    procs = _running_target_procs()
     if procs:
-        print(f"\n[WARN] Сейчас запущены процессы: {', '.join(procs)} (закрой Antigravity перед запуском!)")
+        print(f"\n[WARN] Сейчас запущены процессы: {', '.join(procs)} (закрой Antigravity/Gemini перед запуском!)")
 
     apps, bins = discover_targets(cfg)
     print(f"\nНайдено приложений: {len(apps)}, бинарников для патча: {len(bins)}")
+    for a in apps:
+        print(f"  [app] {a}")
     for b in bins:
         try:
             st = patch_binary(b, dry_run=True)
         except Exception as e:
             st = f"err: {e}"
-        print(f"  - {b} [{st}]")
+        print(f"  [bin] {b} [{st}]")
 
 
 def run_proxy_and_launch(cfg: dict, do_patch: bool, launch_app: bool) -> None:
-    procs = _running_antigravity_procs()
+    procs = _running_target_procs()
     if procs and (do_patch or launch_app):
         print(f"[WARN] Обнаружены запущенные процессы: {', '.join(procs)}")
-        print("       Полностью закрой Antigravity (и трей/Диспетчер задач), иначе прокси/патч могут не примениться!\n")
+        print("       Полностью закрой Antigravity/Gemini (и трей/Диспетчер задач), иначе прокси/патч могут не примениться!\n")
 
     apps, bins = discover_targets(cfg)
     if do_patch:
         if not bins:
-            print("[INFO] Бинарники language_server/agy не найдены автоматически (запуск только с прокси).")
+            print("[INFO] Бинарники language_server/agy/GeminiConnector не найдены автоматически (запуск только с прокси).")
         for b in bins:
             try:
                 print(f"[PATCH] {b.name}: {patch_binary(b)}")
             except PermissionError:
-                print(f"[WARN] Нет прав на запись {b} (закрой Antigravity или запусти от админа/sudo).")
+                print(f"[WARN] Нет прав на запись {b} (закрой приложение или запусти от админа/sudo).")
             except Exception as e:
                 print(f"[WARN] {b.name}: {e}")
 
@@ -1124,18 +1186,20 @@ def run_proxy_and_launch(cfg: dict, do_patch: bool, launch_app: bool) -> None:
     port = proxy.start()
     proxy_url = f"http://127.0.0.1:{port}"
 
-    # Pre-warm SmartDNS relays before launching Antigravity so sign-in never hits 502 on cold start
+    # Pre-warm SmartDNS relays for both Antigravity and Gemini
     if cfg.get("mode") in ("auto", "smartdns_only") and not (cfg.get("mode") == "auto" and proxy.vpn_on()):
         print("[INFO] Подбираю быстрый SmartDNS-релей...")
-        cc_ip = proxy.resolve_smart("cloudcode-pa.googleapis.com")
-        dc_ip = proxy.resolve_smart("daily-cloudcode-pa.googleapis.com")
-        print(f"[SMARTDNS] cloudcode-pa: {cc_ip or 'FAIL'} | daily-cloudcode-pa: {dc_ip or 'FAIL'}")
+        for h in ("cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
+                  "gemini.google.com", "robinfrontend-pa.googleapis.com"):
+            ip = proxy.resolve_smart(h)
+            print(f"[SMARTDNS] {h}: {ip or 'FAIL'}")
 
     daily = proxy.use_daily()
     print(f"\n[OK] Прокси запущен: {proxy_url} | Режим: {cfg['mode']} | VPN: {'ON' if proxy.vpn_on() else 'OFF'}")
     if daily:
-        print(f"[INFO] Основной cloudcode-pa недоступен -> переключено на {DAILY_URL}")
-    print("Для терминала / CLI:")
+        print(f"[INFO] Основной cloudcode-pa недоступен -> переключено на {DAILY_URL} (только для Antigravity)")
+
+    print("Для терминала / CLI / браузера:")
     if platform.system() == "Windows":
         print(f"  set HTTPS_PROXY={proxy_url}")
         if daily:
@@ -1145,25 +1209,12 @@ def run_proxy_and_launch(cfg: dict, do_patch: bool, launch_app: bool) -> None:
 
     if launch_app:
         if apps:
-            env = os.environ.copy()
-            env.update({
-                "HTTPS_PROXY": proxy_url, "https_proxy": proxy_url,
-                "HTTP_PROXY": proxy_url, "http_proxy": proxy_url,
-                "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
-            })
-            if daily:
-                env["CLOUD_CODE_URL"] = DAILY_URL
-            cmd = [
-                str(apps[0]),
-                f"--proxy-server={proxy_url}",
-                "--proxy-bypass-list=localhost;127.0.0.1;[::1]",
-            ]
-            print(f"[LAUNCH] {apps[0]}")
-            subprocess.Popen(cmd, env=env)
+            _launch_apps(apps, proxy_url, daily)
         else:
-            print("[INFO] Antigravity App/IDE не найден в стандартных папках — прокси работает в этом окне.")
+            print("[INFO] Ни Antigravity, ни Gemini Desktop не найдены в стандартных папках — прокси работает в этом окне.")
+            print("       Для веб-версии Gemini: настрой прокси в браузере вручную (или расширением-переключателем).")
 
-    print("\nНе закрывай это окно, пока пользуешься Antigravity (Ctrl+C для выхода)...")
+    print("\nНе закрывай это окно, пока пользуешься Antigravity/Gemini (Ctrl+C для выхода)...")
     try:
         while True:
             time.sleep(1)
@@ -1197,8 +1248,17 @@ def selftest() -> int:
     assert not raw2 and pat2 == [0]
 
     p = ConnectProxy({"mode": "direct", "port": 0, "doh": [], "extra_domains": []})
+    # Antigravity
     assert p.is_ai("us-central1-aiplatform.googleapis.com")
     assert p.is_ai("content-push.googleapis.com")
+    # Gemini
+    assert p.is_ai("gemini.google.com")
+    assert p.is_ai("robinfrontend-pa.googleapis.com")
+    assert p.is_ai("jnn-pa.googleapis.com")
+    assert p.is_ai("accounts.google.com")
+    assert p.is_core_ai("gemini.google.com")
+    assert p.is_core_ai("robinfrontend-pa.googleapis.com")
+    assert not p.is_core_ai("accounts.google.com")
     port = p.start(0)
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
@@ -1212,11 +1272,11 @@ def selftest() -> int:
 
 def menu(cfg: dict) -> int:
     while True:
-        print(f"\n=== Antigravity Desktop RU Bypass v{VERSION} ===")
+        print(f"\n=== Antigravity + Gemini RU Bypass v{VERSION} ===")
         print(f"Режим: {cfg['mode']} | VPN: {'ON' if detect_vpn() else 'OFF'} | Конфиг: {data_dir() / 'config.json'}")
-        print("[1] Запустить Antigravity с обходом (патч входа + прокси)")
+        print("[1] Запустить Antigravity/Gemini с обходом (патч + прокси + запуск)")
         print("[2] Только прокси + запуск (без патча файлов)")
-        print("[3] Только патч входа в аккаунт (убрать User is ineligible)")
+        print("[3] Только патч (Antigravity language_server / GeminiConnector)")
         print("[4] Откатить патч (вернуть оригинальные файлы)")
         print("[5] Проверить связь (SmartDNS / DoH / бинарники)")
         print("[6] Сменить режим (auto -> vpn_only -> smartdns_only -> direct)")
@@ -1249,14 +1309,14 @@ def menu(cfg: dict) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Antigravity Desktop RU Bypass")
+    ap = argparse.ArgumentParser(description="Antigravity + Gemini Desktop RU Bypass")
     ap.add_argument("cmd", nargs="?", choices=["run", "proxy", "patch", "rollback", "diag"])
     ap.add_argument("--version", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     if args.version:
-        print(f"antigravity-ru-bypass v{VERSION}")
+        print(f"antigravity-gemini-ru-bypass v{VERSION}")
         return 0
     if args.selftest:
         return selftest()
